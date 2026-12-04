@@ -1,0 +1,27 @@
+# 仓库统一使用 LF：本工程在 Windows 上检出过（工作区是 CRLF），
+# 一旦把 CRLF 提交进去，Linux/macOS/CI 上的 ./gradlew 会报 "bad interpreter"，
+# Xcode 读 project.pbxproj 也可能出问题。text=auto 让 git 入库时统一转 LF。
+* text=auto eol=lf
+
+# Windows 批处理必须保留 CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 二进制：不参与换行/文本转换
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.zip binary
+*.ipa binary
+*.apk binary
+*.aab binary
+*.jks binary
+*.keystore binary
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary

@@ -1,0 +1,338 @@
+# Orange Cloud — 开源自编译双平台打包（Android 直接安装 APK + iOS 未签名 IPA）
+#
+# 两个平台的「Pro 全解锁」开关不同，已分别注入：
+#   Android：oss 风味（BuildConfig.IS_OSS = true → EntitlementStore.isPro 恒真，无需 Billing）
+#   iOS    ：SWIFT_ACTIVE_COMPILATION_CONDITIONS = OPENSOURCE_UNLOCKED（EntitlementStore.isPro 恒真）
+#
+# 触发方式：
+#   - 推送到 main
+#   - 手动 workflow_dispatch（可传入自建 OAuth Client ID、切换 macOS runner）
+name: Build Android & iOS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      oauth_client_id:
+        description: "Android oss 风味的 Cloudflare OAuth Client ID（留空则该构建无法 OAuth 登录，见 README）"
+        required: false
+        default: ""
+      macos_runner:
+        description: "iOS 构建 runner（需带 Xcode 26+）"
+        required: false
+        type: choice
+        default: macos-26
+        options:
+          - macos-26
+          - macos-latest
+          - macos-15
+      xcode_version:
+        description: "指定 Xcode 版本，如 26.6；留空自动选最新 Xcode 26"
+        required: false
+        default: ""
+      create_release:
+        description: "两个平台都成功后创建 GitHub Release（含双产物）"
+        required: false
+        type: boolean
+        default: true
+
+# Release 步骤需要写权限；其余步骤只读即可（最小权限）
+permissions:
+  contents: write
+
+# 同一分支只跑一条流水线，避免手动触发与推送互相抢占
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # 自建 OAuth Client：优先 workflow_dispatch 输入，其次仓库 Variables（Settings → Variables）
+  OAUTH_CLIENT_ID_VALUE: ${{ inputs.oauth_client_id || vars.OAUTH_CLIENT_ID || '' }}
+
+jobs:
+  # ────────────────────────────────────────────────────────────────────────────
+  # Job 1 · Android oss release APK（可直接安装到手机）
+  # ────────────────────────────────────────────────────────────────────────────
+  build-android:
+    name: Android OSS APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 项目要求 JDK 17（AGP 9.x 硬约束：Gradle ≥ 9.5.0 / JDK 17 / build-tools 36）
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle (with cache)
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager --install "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+          sdkmanager --list_installed
+
+      # 零配置出可直接安装的包：CI 内临时生成一把一次性签名密钥。
+      # ⚠️ 这把 key 每次构建都重新生成 → 后续构建的 APK 无法覆盖安装，需先卸载旧版。
+      #    想长期覆盖升级：把固定 keystore 的 base64 存为 secret，替换下面两步。
+      - name: Generate one-off signing keystore
+        working-directory: apps/android
+        env:
+          KS_PASS: orangecloud
+        run: |
+          set -euo pipefail
+          KS="$RUNNER_TEMP/orange-cloud-ci.jks"
+          keytool -genkeypair -noprompt \
+            -keystore "$KS" -storetype PKCS12 \
+            -alias orangecloud \
+            -keyalg RSA -keysize 4096 -validity 10000 \
+            -storepass "$KS_PASS" -keypass "$KS_PASS" \
+            -dname "CN=Orange Cloud OSS CI, OU=Self-Built, O=Orange Cloud, L=NA, ST=NA, C=NA"
+          # AGP 从 apps/android/keystore.properties 读取（该文件已在 .gitignore 中）
+          {
+            echo "storeFile=$KS"
+            echo "storePassword=$KS_PASS"
+            echo "keyAlias=orangecloud"
+            echo "keyPassword=$KS_PASS"
+          } > keystore.properties
+          echo "✔ keystore 已生成：$KS"
+
+      - name: Build oss release APK
+        working-directory: apps/android
+        run: |
+          set -euo pipefail
+          # 容错：Windows 上检出过的仓库可能丢了 exec 位/带了 CRLF，会报 "bad interpreter"
+          chmod +x gradlew && sed -i 's/\r$//' gradlew
+          # oss 风味 = IS_OSS=true = Pro 全解锁（无 Billing 依赖）
+          ARGS=(":app:assembleOssRelease")
+          if [ -n "${OAUTH_CLIENT_ID_VALUE:-}" ]; then
+            ARGS+=("-POAUTH_CLIENT_ID=${OAUTH_CLIENT_ID_VALUE}")
+            echo "▶ 已注入自建 OAuth Client ID"
+          else
+            echo "::warning::未提供 OAUTH_CLIENT_ID —— APK 能安装、Pro 全解锁，但 OAuth 登录会失败（需自建 Client + 回调中转）"
+          fi
+          ./gradlew "${ARGS[@]}" --stacktrace
+
+      - name: Verify APK (signed + Pro unlocked)
+        working-directory: apps/android
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/oss/release/app-oss-release.apk"
+          if [ ! -f "$APK" ]; then
+            echo "✗ 未找到已签名 APK：$APK（keystore 缺失时会产出 *-unsigned.apk，装不上）"
+            ls -R app/build/outputs/apk || true
+            exit 1
+          fi
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "$SDK/build-tools" -maxdepth 2 -name apksigner -type f | sort -V | tail -1)"
+          "$APKSIGNER" verify --print-certs "$APK"
+
+          # 断言 Pro 解锁：oss 风味必须编译出 IS_OSS = true
+          BC="$(find app/build -name 'BuildConfig.java' -path '*oss*release*' | head -1)"
+          [ -n "$BC" ] || BC="$(find app/build -name 'BuildConfig.java' | head -1)"
+          echo "▶ BuildConfig: $BC"
+          grep -E 'IS_OSS|OAUTH_CLIENT_ID' "$BC"
+          grep -q 'IS_OSS = true' "$BC" || { echo "✗ IS_OSS 非 true，Pro 未解锁"; exit 1; }
+
+      - name: Stage APK
+        working-directory: apps/android
+        run: |
+          set -euo pipefail
+          VERSION="$(grep -m1 'versionName *=' app/build.gradle.kts | sed -E 's/.*"(.*)".*/\1/')"
+          mkdir -p dist
+          OUT="dist/OrangeCloud-Android-OSS-${VERSION}.apk"
+          cp "app/build/outputs/apk/oss/release/app-oss-release.apk" "$OUT"
+          sha256sum "$OUT" | tee "$OUT.sha256"
+          ls -lh dist
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OrangeCloud-Android-OSS
+          path: |
+            apps/android/dist/*.apk
+            apps/android/dist/*.sha256
+          if-no-files-found: error
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # Job 2 · iOS 未签名 IPA（真机 arm64，Payload/*.app）
+  # ────────────────────────────────────────────────────────────────────────────
+  build-ios:
+    name: iOS Unsigned IPA
+    # 项目要求 Xcode 26+（Swift 6.2 编译器、iOS 26 SDK）；macos-26 默认自带 Xcode 26.6
+    runs-on: ${{ inputs.macos_runner || 'macos-26' }}
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        env:
+          XCODE_VERSION_INPUT: ${{ inputs.xcode_version || '' }}
+        run: |
+          set -euo pipefail
+          # macOS 自带的 BSD sort 不支持 -V，先探测再决定用哪个
+          if printf 'a\nb\n' | sort -V >/dev/null 2>&1; then SORTER="sort -V"; else SORTER="sort"; fi
+          if [ -n "$XCODE_VERSION_INPUT" ] && [ -d "/Applications/Xcode_${XCODE_VERSION_INPUT}.app" ]; then
+            APP="/Applications/Xcode_${XCODE_VERSION_INPUT}.app"
+          else
+            # 优先最新 Xcode 26；没有再退到任意最新版本 / 默认路径
+            APP="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | $SORTER | tail -1)"
+            [ -n "${APP:-}" ] || APP="$(ls -d /Applications/Xcode_[0-9]*.app 2>/dev/null | $SORTER | tail -1)"
+            [ -n "${APP:-}" ] || APP="/Applications/Xcode.app"
+          fi
+          sudo xcode-select -s "$APP"
+          echo "▶ 使用 Xcode：$APP"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Resolve Swift packages
+        working-directory: apps/ios/Orange Cloud
+        run: |
+          set -euo pipefail
+          xcodebuild -resolvePackageDependencies \
+            -project "Orange Cloud.xcodeproj" \
+            -scheme "Orange Cloud" \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages"
+
+      # 关闭签名 + 注入 OPENSOURCE_UNLOCKED（命令行 override 对整个 scheme 的所有 target 生效）。
+      # 构建 generic/platform=iOS（iphoneos, arm64），并顺带编译内嵌 Watch / 小组件 / 通知扩展。
+      - name: Build iphoneos (Release, unsigned, unlocked)
+        working-directory: apps/ios/Orange Cloud
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project "Orange Cloud.xcodeproj" \
+            -scheme "Orange Cloud" \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            ONLY_ACTIVE_ARCH=NO \
+            SWIFT_ACTIVE_COMPILATION_CONDITIONS="OPENSOURCE_UNLOCKED" \
+            build 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log"
+
+      - name: Verify Pro unlock is applied
+        working-directory: apps/ios/Orange Cloud
+        run: |
+          set -euo pipefail
+          # xcodebuild -showBuildSettings 接受 buildsetting=value 覆盖，用来证明该条件真的传到了工程里
+          SETTINGS="$(xcodebuild \
+            -project "Orange Cloud.xcodeproj" \
+            -scheme "Orange Cloud" \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -showBuildSettings \
+            SWIFT_ACTIVE_COMPILATION_CONDITIONS=OPENSOURCE_UNLOCKED 2>/dev/null \
+            | grep -E '^[[:space:]]*SWIFT_ACTIVE_COMPILATION_CONDITIONS' | sort -u)"
+          echo "$SETTINGS"
+          echo "$SETTINGS" | grep -q 'OPENSOURCE_UNLOCKED' || {
+            echo "✗ OPENSOURCE_UNLOCKED 未进入 SWIFT_ACTIVE_COMPILATION_CONDITIONS，Pro 不会解锁"
+            exit 1
+          }
+          APP="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Orange Cloud.app"
+          echo "▶ .app 产物：$APP"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist" || true
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist" || true
+          lipo -archs "$APP/Orange Cloud" || true
+
+      # 标准未签名 IPA：Payload/Orange Cloud.app，用 ditto 打成 zip（保留符号链接与 metadata）
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/Orange Cloud.app"
+          [ -d "$APP" ] || { echo "✗ 找不到 .app 产物：$APP"; exit 1; }
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")"
+          mkdir -p "$RUNNER_TEMP/ipa/Payload" dist
+          cp -R "$APP" "$RUNNER_TEMP/ipa/Payload/"
+          OUT="dist/OrangeCloud-iOS-Unsigned-${VERSION}.ipa"
+          ditto -c -k --sequesterRsrc --keepParent "$RUNNER_TEMP/ipa/Payload" "$OUT"
+          # 同步一份固定文件名，便于直接双击/分享
+          cp "$OUT" dist/OrangeCloud-iOS-Unsigned.ipa
+          unzip -l "$OUT" | head -20
+          shasum -a 256 dist/*.ipa | tee dist/OrangeCloud-iOS-Unsigned.sha256
+          ls -lh dist
+
+      - name: Upload iOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OrangeCloud-iOS-Unsigned
+          path: |
+            dist/*.ipa
+            dist/*.sha256
+          if-no-files-found: error
+
+  # ────────────────────────────────────────────────────────────────────────────
+  # Job 3 · 可选加分项：两个平台都成功后，把双产物挂到 GitHub Release
+  # ────────────────────────────────────────────────────────────────────────────
+  release:
+    name: Attach artifacts to Release
+    needs: [build-android, build-ios]
+    if: >-
+      needs['build-android'].result == 'success' &&
+      needs['build-ios'].result == 'success' &&
+      (github.event_name == 'push' || inputs.create_release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: build-${{ github.run_number }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          FILES=$(find artifacts -type f \( -name '*.apk' -o -name '*.ipa' -o -name '*.sha256' \) | sort)
+          echo "$FILES"
+          [ -n "$FILES" ] || { echo "✗ 没有可发布产物"; exit 1; }
+          {
+            echo "自编译构建，全 Pro 功能已解锁。"
+            echo
+            echo "- **Android**：oss 风味 APK，已用 CI 一次性密钥签名，可直接安装（覆盖安装需先卸载旧版）。"
+            echo "- **iOS**：未签名 IPA，需自行用开发者证书重签（Sideloadly / AltStore / Xcode）后安装。"
+            echo
+            echo "OAuth 登录需自建 Cloudflare OAuth Client 与回调中转，详见仓库 README。"
+            echo
+            echo "commit: \`$SHA\`"
+          } > notes.md
+          gh release create "$TAG" $FILES \
+            --repo "$REPO" \
+            --title "Orange Cloud build #${{ github.run_number }} (OSS / Unlocked)" \
+            --notes-file notes.md \
+            --prerelease
+
+      - name: Job summary
+        run: |
+          {
+            echo "### Orange Cloud 构建产物"
+            echo ""
+            echo "| 平台 | Artifact | 说明 |"
+            echo "|---|---|---|"
+            echo "| Android | \`OrangeCloud-Android-OSS\` | oss 风味，Pro 全解锁，已签名可直接安装 |"
+            echo "| iOS | \`OrangeCloud-iOS-Unsigned\` | 未签名 IPA（iphoneos/arm64，Payload/*.app） |"
+            echo ""
+            echo "Release: \`build-${{ github.run_number }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
